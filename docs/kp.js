@@ -2,8 +2,8 @@
  * kp.js — kinopub source plugin for Lampa
  *
  * Author: mainsync-afk
- * Repo:   https://github.com/mainsync-afk/lampa_kinopub
- * URL:    https://mainsync-afk.github.io/lampa_kinopub/kp.js
+ * Repo:   https://github.com/vic-vv/lampa_kinopub (fork of mainsync-afk/lampa_kinopub)
+ * URL:    https://vic-vv.github.io/lampa_kinopub/kp.js
  *
  * Targets: Samsung Tizen (primary), webOS, Android, browser.
  * Plays through Lampa's built-in HTML5 player and Tizen AVPlayer.
@@ -23,7 +23,7 @@
    *  CONSTANTS                                                   *
    * ============================================================ */
 
-  var PLUGIN_VERSION  = '1.0.73';
+  var PLUGIN_VERSION  = '1.0.74';
   // Public manifest-proxy URL — set near KP_PROXY_URL declaration below.
   var COMPONENT_NAME  = 'online_kp';
   var BALANSER        = 'kpapi';
@@ -82,8 +82,21 @@
   var CLIENT_ID       = 'xbmc';
   var CLIENT_SECRET   = 'cgg3gtifu46urtfp2zp1nqtba0k2ezxh';
 
-  var API_HOST        = 'https://api.service-kp.com';
-  var DEVICE_PAGE     = 'https://kino.pub/device';
+  // v1.0.74: kinopub was renamed to Kino.Watch; the kino.pub domain is no
+  // longer controlled by the service. The site and the device-activation page
+  // are now on kino.watch. The JSON API still lives on api.service-kp.com,
+  // and api.srvkp.com is an official mirror (used by the Kino.Watch Android
+  // app and the Kodi add-on) that accepts the same client and tokens.
+  // On a network-level failure (no HTTP status: DNS block, TLS reset, CORS)
+  // the plugin retries on the next host and remembers the one that worked.
+  var API_HOSTS       = ['https://api.service-kp.com', 'https://api.srvkp.com'];
+  var KEY_API_HOST    = 'kp_api_host';
+  var API_HOST        = (function () {
+    var h = '';
+    try { h = Lampa.Storage.get(KEY_API_HOST, '') || ''; } catch (e) {}
+    return API_HOSTS.indexOf(h) >= 0 ? h : API_HOSTS[0];
+  })();
+  var DEVICE_PAGE     = 'https://kino.watch/device';
 
   // Storage keys
   var KEY_TOKEN       = 'kp_token';
@@ -307,7 +320,22 @@
      * source can cancel pending kinopub requests on destroy/back. Falls back to
      * a temporary network when none provided (e.g. background profile check).
      */
-    function call(method, url, postData, headers, network, success, error, timeoutMs) {
+    /** Index of the API host that `url` starts with, or -1. */
+    function hostIndexOf(url) {
+      for (var i = 0; i < API_HOSTS.length; i++) {
+        if (url.indexOf(API_HOSTS[i] + '/') === 0) return i;
+      }
+      return -1;
+    }
+
+    function rememberHost(idx) {
+      if (API_HOST === API_HOSTS[idx]) return;
+      Logger.info('net', 'switching API host', { from: API_HOST, to: API_HOSTS[idx] });
+      API_HOST = API_HOSTS[idx];
+      try { Lampa.Storage.set(KEY_API_HOST, API_HOST); } catch (e) {}
+    }
+
+    function call(method, url, postData, headers, network, success, error, timeoutMs, _attempt) {
       var net = network || new Lampa.Reguest();
       net.timeout(timeoutMs || 15000);
 
@@ -316,12 +344,28 @@
         // Lampa.Reguest treats post_data argument as POST body and forces method=POST
       }
 
+      var attempt = _attempt || 0;
+      var hostIdx = hostIndexOf(url);
       var fullUrl = proxify(url);
 
       // .silent(url, complite, error, post_data?, params?) — params.headers supported.
       net.silent(fullUrl, function (json) {
+        if (hostIdx >= 0) rememberHost(hostIdx);
         success(json);
       }, function (xhr, status) {
+        var http = xhr && xhr.status;
+        // No HTTP status = request never got a response (DNS/TLS block,
+        // CORS rejection, timeout). Try the next API mirror once per host.
+        // 'abort' means network.clear() was called on purpose — don't retry.
+        if (!http && status !== 'abort' && hostIdx >= 0 && attempt < API_HOSTS.length - 1) {
+          var nextIdx = (hostIdx + 1) % API_HOSTS.length;
+          var altUrl = API_HOSTS[nextIdx] + url.slice(API_HOSTS[hostIdx].length);
+          Logger.warn('net', 'API host unreachable, trying mirror', {
+            from: API_HOSTS[hostIdx], to: API_HOSTS[nextIdx], status: status
+          });
+          call(method, altUrl, postData, headers, network, success, error, timeoutMs, attempt + 1);
+          return;
+        }
         error(xhr || {}, status);
       }, postData || false, params);
     }
@@ -342,7 +386,7 @@
             success(json);
           } else {
             Logger.error('auth', 'device code unexpected response', json);
-            error({}, 'bad_response');
+            error({ responseJSON: json }, 'bad_response');
           }
         },
         function (xhr, status) {
@@ -2102,9 +2146,50 @@
     Logger.info('auth', 'modal closed', { reason: reason || 'manual' });
   }
 
+  /**
+   * Human-readable reason for an auth failure, shown in Noty. Without this
+   * the user only sees "auth error" and can't tell a CORS/DNS block (typical
+   * for browser-based TVs such as Hisense VIDAA) from a server-side refusal.
+   */
+  function authErrorText(xhr, status) {
+    var base = Lampa.Lang.translate('kp_auth_error');
+    var http = xhr && xhr.status;
+    var body = (xhr && xhr.responseJSON) || null;
+    if (!body && xhr && xhr.responseText) {
+      try { body = JSON.parse(xhr.responseText); } catch (e) {}
+    }
+    var apiErr = body && (body.error_description || body.error);
+    if (apiErr) return base + ': ' + apiErr + (http ? ' (HTTP ' + http + ')' : '');
+    if (http) return base + ': HTTP ' + http;
+    return base + ': ' + Lampa.Lang.translate('kp_auth_err_net') +
+           ' [' + API_HOST.replace(/^https?:\/\//, '') + (status ? ', ' + status : '') + ']';
+  }
+
+  /**
+   * Prefer the activation URL returned by the API, unless it points at the
+   * old kino.pub domain (no longer controlled by the service — entering a
+   * code there is unsafe). Fallback: DEVICE_PAGE (kino.watch/device).
+   */
+  function pickDevicePage(json) {
+    var u = json && (json.verification_uri || json.verification_url);
+    if (u && /^https:\/\//i.test(u) && !/^https:\/\/([a-z0-9-]+\.)*kino\.pub(\/|$)/i.test(u)) return u;
+    return DEVICE_PAGE;
+  }
+
   function openAuthModal(onSuccess) {
-    Logger.info('auth', 'starting device flow');
+    // v1.0.74: guard against parallel flows (settings button + source
+    // constructor). Before, a second call overwrote pingTimer and leaked
+    // the first interval.
+    if (auth_state.network || auth_state.modalOpen) {
+      Logger.info('auth', 'device flow already in progress, skip');
+      return;
+    }
+    Logger.info('auth', 'starting device flow', { host: API_HOST });
     auth_state.network = new Lampa.Reguest();
+
+    // Immediate feedback: the modal itself appears only after the code
+    // arrives, so on a slow/blocked network the user used to see nothing.
+    try { Lampa.Noty.show(Lampa.Lang.translate('kp_auth_wait') + '...'); } catch (e) {}
 
     var modal = $(
       '<div>' +
@@ -2115,8 +2200,8 @@
             'style="text-align:center; margin-top: 1em; background-color: #333; color: #fff; padding: 0.6em 1em; font-size: 1.4em; letter-spacing: 0.2em;">' +
           Lampa.Lang.translate('kp_auth_wait') + '...' +
         '</div>' +
-        '<div style="margin-top:1em; opacity:.7; text-align:center;">' +
-          Lampa.Lang.translate('kp_auth_url') +
+        '<div class="kp-auth-url" style="margin-top:1em; opacity:.7; text-align:center;">' +
+          DEVICE_PAGE +
         '</div>' +
         '<br>' +
         '<div class="broadcast__scan"><div></div></div>' +
@@ -2131,8 +2216,12 @@
     // Lampa's activity-toggle close it as a side effect — same trick filmix uses.
     function showModal() {
       if ($('.modal').length) {
-        Logger.warn('auth', 'modal already exists, skipping open');
-        return;
+        // v1.0.74: previously we silently skipped here, leaving the flow
+        // half-alive (polling gated on modalOpen never ran) with nothing on
+        // screen. Our own modal can't be open (guarded above), so this is a
+        // foreign/stale one — close it and show ours.
+        Logger.warn('auth', 'foreign modal present, closing it');
+        try { Lampa.Modal.close(); } catch (e) {}
       }
       var prevController = (Lampa.Controller.enabled() || {}).name || 'content';
       auth_state.modalOpen = true;
@@ -2156,15 +2245,25 @@
     }
 
     KP.deviceCode(auth_state.network, function (json) {
+      if (!auth_state.network) return; // flow was cancelled meanwhile
       device_code = json.code;
       user_code = json.user_code;
-      var interval = (json.interval || 5) * 1000;
+      var interval = Math.max(json.interval || 5, 2) * 1000;
+      var deadline = Date.now() + Math.max(json.expires_in || 300, 30) * 1000;
+      var devicePage = pickDevicePage(json);
+      Logger.info('auth', 'activation page', { page: devicePage, api: json.verification_uri || null });
       modal.find('.selector').text(user_code);
+      modal.find('.kp-auth-url').text(devicePage);
 
       showModal();
 
       auth_state.pingTimer = setInterval(function () {
         if (!auth_state.modalOpen) return;
+        if (Date.now() > deadline) {
+          closeAuthModal('expired');
+          Lampa.Noty.show(Lampa.Lang.translate('kp_auth_expired'));
+          return;
+        }
         KP.pollDeviceToken(auth_state.network, device_code, function () {
           closeAuthModal('ok');
           // Note: we do NOT touch device serverLocation here — kinopub has its
@@ -2185,14 +2284,14 @@
           }
         }, function () {
           // pending - keep polling
-        }, function () {
+        }, function (xhr, status) {
           closeAuthModal('error');
-          Lampa.Noty.show(Lampa.Lang.translate('kp_auth_error'));
+          Lampa.Noty.show(authErrorText(xhr, status));
         });
       }, interval);
-    }, function () {
+    }, function (xhr, status) {
       closeAuthModal('init_error');
-      Lampa.Noty.show(Lampa.Lang.translate('kp_auth_error'));
+      Lampa.Noty.show(authErrorText(xhr, status));
     });
   }
 
@@ -3964,6 +4063,25 @@
 
     Lampa.SettingsApi.addParam({
       component: 'kp',
+      param: {
+        name: KEY_API_HOST, type: 'select',
+        values: (function () {
+          var v = {};
+          for (var i = 0; i < API_HOSTS.length; i++) v[API_HOSTS[i]] = API_HOSTS[i].replace(/^https?:\/\//, '');
+          return v;
+        })(),
+        "default": API_HOSTS[0]
+      },
+      field: { name: Lampa.Lang.translate('kp_set_api_host'), description: Lampa.Lang.translate('kp_set_api_host_descr') },
+      onChange: function (v) {
+        var h = Lampa.Storage.get(KEY_API_HOST, '') || v;
+        if (API_HOSTS.indexOf(h) >= 0) API_HOST = h;
+        Logger.info('settings', 'API host set', { host: API_HOST });
+      }
+    });
+
+    Lampa.SettingsApi.addParam({
+      component: 'kp',
       param: { name: KEY_PROXY, type: 'input', values: '', "default": '' },
       field: { name: Lampa.Lang.translate('kp_set_proxy'), description: Lampa.Lang.translate('kp_set_proxy_descr') }
     });
@@ -4057,14 +4175,29 @@
         ua: 'Авторизація kinopub'
       },
       kp_auth_text: {
-        ru: 'Откройте на телефоне или ПК страницу kino.pub/device и введите код:',
-        en: 'Open kino.pub/device on your phone or PC and enter the code:',
-        ua: 'Відкрийте на телефоні чи ПК сторінку kino.pub/device та введіть код:'
+        ru: 'Откройте на телефоне или ПК страницу активации устройства Kino.Watch и введите код:',
+        en: 'Open the Kino.Watch device activation page on your phone or PC and enter the code:',
+        ua: 'Відкрийте на телефоні чи ПК сторінку активації пристрою Kino.Watch та введіть код:'
       },
-      kp_auth_url: {
-        ru: 'https://kino.pub/device',
-        en: 'https://kino.pub/device',
-        ua: 'https://kino.pub/device'
+      kp_auth_err_net: {
+        ru: 'сервер не ответил — домен заблокирован или запрос отклонён браузером ТВ (CORS). Укажите CORS-прокси в настройках KinoPub',
+        en: 'no response — host blocked or request rejected by the TV browser (CORS). Set a CORS proxy in KinoPub settings',
+        ua: 'сервер не відповів — домен заблоковано або запит відхилено браузером ТВ (CORS). Вкажіть CORS-проксі в налаштуваннях KinoPub'
+      },
+      kp_auth_expired: {
+        ru: 'Код активации истёк. Запустите авторизацию заново',
+        en: 'Activation code expired. Start authorization again',
+        ua: 'Код активації сплив. Запустіть авторизацію знову'
+      },
+      kp_set_api_host: {
+        ru: 'Сервер API',
+        en: 'API server',
+        ua: 'Сервер API'
+      },
+      kp_set_api_host_descr: {
+        ru: 'Основной или зеркало. При недоступности плагин сам переключается на другой и запоминает рабочий.',
+        en: 'Main or mirror. The plugin falls back automatically and remembers the working one.',
+        ua: 'Основний або дзеркало. Плагін сам перемикається і запамʼятовує робочий.'
       },
       kp_auth_wait: {
         ru: 'Получаем код',
@@ -4177,9 +4310,9 @@
         ua: 'Авторизуватися'
       },
       kp_set_login_descr: {
-        ru: 'Открыть окно с кодом для kino.pub/device',
-        en: 'Open the kino.pub/device code dialog',
-        ua: 'Відкрити вікно з кодом для kino.pub/device'
+        ru: 'Открыть окно с кодом для kino.watch/device',
+        en: 'Open the kino.watch/device code dialog',
+        ua: 'Відкрити вікно з кодом для kino.watch/device'
       },
       kp_set_region: {
         ru: 'Авто-выбор региона CDN',
@@ -4187,9 +4320,9 @@
         ua: 'Автовибір регіону CDN'
       },
       kp_set_region_descr: {
-        ru: 'Опционально. Полноценное управление настройками устройства доступно на kino.pub в разделе устройств. Эта кнопка - быстрый способ переключить kinopub на ближайший CDN (RU/UA/BY) одним нажатием.',
-        en: 'Optional shortcut. Full device-settings UI is available on kino.pub. This just switches the device to a CIS CDN (RU/UA/BY) in one tap.',
-        ua: 'Опціонально. Повне керування налаштуваннями пристрою доступне на kino.pub. Ця кнопка - швидке перемикання на найближчий CDN (RU/UA/BY).'
+        ru: 'Опционально. Полноценное управление настройками устройства доступно на kino.watch в разделе устройств. Эта кнопка - быстрый способ переключить kinopub на ближайший CDN (RU/UA/BY) одним нажатием.',
+        en: 'Optional shortcut. Full device-settings UI is available on kino.watch. This just switches the device to a CIS CDN (RU/UA/BY) in one tap.',
+        ua: 'Опціонально. Повне керування налаштуваннями пристрою доступне на kino.watch. Ця кнопка - швидке перемикання на найближчий CDN (RU/UA/BY).'
       },
       kp_region_running: {
         ru: 'Перенастройка региона...',
